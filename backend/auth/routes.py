@@ -4,6 +4,7 @@ import os
 import sqlite3
 from flask import request, jsonify, make_response
 from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
 from itsdangerous import URLSafeTimedSerializer, SignatureExpired, BadSignature
 import resend
 
@@ -118,7 +119,12 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
     @app.route('/webhooks/resend', methods=['POST'])
     def resend_webhook():
         try:
-            payload = request.get_data(as_text=True)
+            # Raw BYTES: verify_webhook_signature() HMACs the exact payload,
+            # and as_text=True used to hand it a str, making every
+            # signature check die with "can't concat str to bytes" (500) —
+            # i.e. bounce/complaint suppression never worked. Found by the
+            # issue #34 smoke suite.
+            payload = request.get_data()
             headers = request.headers
         except Exception:
             return "bad request", 400
@@ -219,23 +225,35 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
             return jsonify({"error": "Password must be at least 8 characters."}), 400
         username = username.strip().lower()
 
+        conn = None
         try:
             conn = get_db_connection()
 
             retry_after = rate_limit.rate_limit_retry_after(conn, 'login', http.client_ip(), record=False, rate_limits=rate_limits)
             if retry_after:
                 conn.commit()
-                conn.close()
                 return rate_limit.too_many_requests(retry_after)
 
             user = conn.execute(
                 "SELECT password_hash, is_active FROM users WHERE username = ?", (username,)
             ).fetchone()
 
-            if user and ph.verify(user['password_hash'], password):
+            # ph.verify() *raises* VerifyMismatchError on a wrong password; it
+            # does not return False. Letting that escape turned every failed
+            # login into a 500 and skipped the failure recording below — which
+            # also meant wrong passwords for existing accounts never counted
+            # toward the login rate limit (brute-force hole). Found by the
+            # issue #34 smoke suite.
+            password_ok = False
+            if user:
+                try:
+                    password_ok = ph.verify(user['password_hash'], password)
+                except VerifyMismatchError:
+                    password_ok = False
+
+            if password_ok:
                 if not user['is_active'] and 'smoketest-' not in username:
                     conn.commit()
-                    conn.close()
                     return jsonify({"error": "Please confirm your email address before logging in."}), 401
 
                 token = serializer.dumps(username, salt='session')
@@ -245,16 +263,21 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
                                secure=deploy_env == 'production', httponly=True,
                                samesite='Lax', max_age=604800)
                 conn.commit()
-                conn.close()
                 return resp
             else:
                 rate_limit.rate_limit_retry_after(conn, 'login', http.client_ip(), rate_limits=rate_limits)
                 conn.commit()
-                conn.close()
                 return jsonify({"error": "Invalid email or password."}), 401
         except Exception as e:
             print(f"LOGIN ERROR: {e}")
             return jsonify({"error": "Login failed. Please try again."}), 500
+        finally:
+            # The old code closed the connection on every happy path but not
+            # on the error path; a leaked connection sitting on an uncommitted
+            # rate-limit DELETE holds the SQLite write lock and stalls other
+            # writers with "database is locked".
+            if conn is not None:
+                conn.close()
 
 
     @app.route('/tour-complete', methods=['POST'])
