@@ -34,6 +34,7 @@ Known gaps documented by tests (see ISSUES.md section 8):
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 import time
 
@@ -196,6 +197,26 @@ def auth_login_no_existence_leak(h):
     assert r_existing.status_code == 401
     assert r_ghost.status_code == 401
     assert r_existing.json() == r_ghost.json(), "login responses differ — account enumeration leak"
+
+
+def auth_login_malformed_hash_rejected(h):
+    # Regression for the narrow argon2 catch: a malformed stored hash raises
+    # InvalidHashError (a ValueError subclass, not an Argon2Error). Pre-fix
+    # it escaped to a 500 that also skipped the rate-limit failure record.
+    email, _, _ = h.new_user()
+    conn = h.db()
+    conn.execute(
+        "UPDATE users SET password_hash = ? WHERE username = ?",
+        ("not-a-valid-hash", email),
+    )
+    conn.commit()
+    conn.close()
+    wrong_pw = h.default_password + "x"  # real password + 1 char: wrong, still ≥8 chars
+    r = requests.post(
+        h.url("/login"), json={"username": email, "password": wrong_pw}, timeout=15
+    )
+    assert r.status_code == 401, f"malformed hash -> {r.status_code}, want 401"
+    assert h.rate_bucket_hits("login") >= 1, "verify failure not recorded against the limiter"
 
 
 def auth_login_invalid_email_format(h):
@@ -736,6 +757,32 @@ def err_webhook_nonascii_signature_rejected(h):
     assert r.status_code == 401, f"non-ASCII signature must 401, not 5xx: {r.status_code}"
 
 
+def err_webhook_suppression_failure_returns_5xx(h):
+    # Regression: a 200 on suppression failure tells Resend the event was
+    # handled, so bounces are silently dropped exactly when the DB is
+    # contended. Hold a write lock so suppress_email's INSERT hits
+    # SQLITE_BUSY (server sqlite3 timeout: 5s), then expect a retryable 5xx.
+    email = f"locked-{random_string(8)}@example.com"
+    payload = json.dumps({
+        "type": "email.bounced",
+        "created_at": "2026-12-07T00:00:00.000Z",
+        "data": {"email_id": "stub-email-id", "to": [email]},
+    }).encode()
+    headers, payload = sign_webhook_payload(h.webhook_secret, payload)
+
+    blocker = sqlite3.connect(h.db_path, timeout=1, isolation_level=None)
+    blocker.execute("BEGIN IMMEDIATE")  # take the write lock (WAL-safe)
+    try:
+        r = requests.post(
+            h.url("/webhooks/resend"), headers=headers, data=payload, timeout=30
+        )
+        assert r.status_code >= 500, f"suppression failure must 5xx for retry, got {r.status_code}"
+        assert not h.is_suppressed(email), "address suppressed despite failed INSERT"
+    finally:
+        blocker.rollback()
+        blocker.close()
+
+
 def err_webhook_stale_timestamp_rejected(h):
     email = f"stalewh-{random_string(8)}@example.com"
     payload = json.dumps({"type": "email.bounced", "email": email}).encode()
@@ -807,6 +854,7 @@ CATEGORIES = [
         ("login sets httponly session cookie", auth_login_sets_session_cookie),
         ("login with wrong password returns 401", auth_login_wrong_password),
         ("login does not leak account existence", auth_login_no_existence_leak),
+        ("login with malformed stored hash returns 401, not 500", auth_login_malformed_hash_rejected),
         ("login validates email format", auth_login_invalid_email_format),
         ("resend-confirmation queues another email", auth_resend_confirmation),
         ("resend-confirmation does not enumerate accounts", auth_resend_does_not_enumerate),
@@ -854,6 +902,7 @@ CATEGORIES = [
         ("complaint webhook suppresses address", err_webhook_complained_suppresses),
         ("webhook without recipients suppresses nothing (no empty-string row)", err_webhook_missing_recipients_is_noop),
         ("webhook with non-ASCII signature rejected, not 500", err_webhook_nonascii_signature_rejected),
+        ("webhook suppression failure returns 5xx so Resend retries", err_webhook_suppression_failure_returns_5xx),
         ("webhook with stale timestamp rejected", err_webhook_stale_timestamp_rejected),
     ]),
     ("Auth Middleware", [

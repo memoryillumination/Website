@@ -422,15 +422,14 @@ any validation, so `{"settings": "{oops"}` surfaces as a 500 HTML error page.
 Should be a 400 with a JSON error body like the other input validation. The
 smoke suite pins current behavior and flags the test to flip when fixed.
 
-### 8.5 The connection-leak shape of 8.1 exists in four more places
-`register()`, `resend_confirmation()` and `update_subscription_tier()` close
-the connection on happy paths but not in their `except` branches, and
-`backend/jobs.py`'s `job_result()` opens a connection, calls `load_job()`,
-then closes with no try/finally — if `load_job` raises (e.g. DB locked) the
-connection leaks. Lower frequency than 8.1 (their exceptions are rarer), but
-same shape: a leaked connection on an open write transaction can stall the
-SQLite writer. Worth a sweep to `try/finally` if any of them grows error
-handling.
+### 8.5 ~~The connection-leak shape of 8.1 exists in more places~~ FIXED (issue #46 follow-up)
+The sweep is done. `register()`, `resend_confirmation()`,
+`update_subscription_tier()` and `complete_tour()` (found during the sweep —
+its `except` branch also returned without closing) all close in `finally`
+now, as does `confirm_email()` — whose `SignatureExpired`/`BadSignature`/
+`Exception` handlers returned without closing, leaking one connection per
+invalid confirm-link click — and `backend/jobs.py`'s `job_result()` (now
+try/finally around `load_job()`, mirroring its sibling `job_status()`).
 
 ### 8.6 `periodic_cleanup()` never runs — the jobs table grows unbounded
 **`backend/app.py` — `increment_request_count()`** — the "every 100 requests"
@@ -440,6 +439,34 @@ Rate-limit rows are still cleaned per request by `rate_limit_retry_after()`'s
 own DELETE, but job rows older than `job_retention_seconds` are never deleted.
 Open: make the counter persistent (module global or app context) or move
 cleanup to a scheduled task.
+
+### 8.7 ~~`/webhooks/resend` returned 200 even when suppression failed~~ FIXED (issue #46 follow-up)
+If `suppress_email` raised (e.g. `database is locked`), the handler logged
+and fell through to `return "ok", 200` — telling Resend the event was
+handled, so the bounce/complaint was silently dropped exactly when the DB
+was contended (and the connection leaked). Now returns 500 on failure so
+Resend retries, with a `finally` close. Regression-tested by holding a write
+lock on the DB (`BEGIN IMMEDIATE` from the test process) so the INSERT hits
+SQLITE_BUSY and the route must 5xx.
+
+### 8.8 ~~Login caught only `VerifyMismatchError`~~ FIXED (issue #46 follow-up)
+A malformed/stale stored hash raises `InvalidHashError` — a `ValueError`
+subclass, *not* an `Argon2Error` — which escaped to the outer handler: 500
+and no rate-limit failure record, i.e. the brute-force hole of 8.1 with a
+narrower trigger. Now catches `(VerifyMismatchError, InvalidHashError)` →
+401 + recorded. Regression-tested by corrupting a user's hash directly.
+
+### 8.9 Harness fidelity gaps (test-side) FIXED (issue #46 follow-up)
+`container_idle_timeout` was hardcoded to 270 instead of mirroring
+`config.py`'s `config.get('container_idle_timeout', 270)` — silent
+divergence if the key is ever set; now reads the patched config.
+`new_user()`'s docstring claimed it cleared only the register bucket; it
+clears ALL buckets — docstring corrected, and the ordering trap documented
+at the one test that mixes user creation with rate-limit assertions.
+Residual (accepted): the cold-start test computes its expectation just
+before the upload, so a job aging across the `CONTAINER_IDLE_TIMEOUT`
+boundary between the two reads could flip the prediction — unreachable in a
+1–2 min suite run (no job lives that long).
 
 ### Note — the Modal protocol path is now testable offline
 §3.2 said the spawn/poll path had never run against a live GPU. It still

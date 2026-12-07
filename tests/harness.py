@@ -426,8 +426,10 @@ class Harness:
 
     @property
     def container_idle_timeout(self):
-        # config.py default; not present in .config.json
-        return 270
+        # Mirror config.py: read the patched .config.json, falling back to
+        # the same default. Hardcoding 270 would silently diverge if the
+        # key is ever set (bug-hunter review of #45).
+        return self._cfg.get("container_idle_timeout", 270)
 
     def rate_limit(self, name):
         entry = self._cfg["rate_limits"][name]
@@ -594,9 +596,11 @@ class Harness:
         """
         Register, confirm and log in a fresh user.
 
-        Returns (email, password, session). Clears the register rate-limit
-        bucket afterwards so the shared per-IP quota never stalls the suite;
-        rate-limit tests manage their own buckets explicitly.
+        Returns (email, password, session). Side effect: clears ALL
+        rate-limit buckets afterwards (not just the register one) so the
+        shared per-IP quota never stalls the suite. Tests that mix user
+        creation with rate-limit assertions must create the user FIRST,
+        then clear_rate_buckets() again before establishing bucket state.
         """
         email = f"{prefix}-{random_string(8)}@example.com"
         password = self.default_password

@@ -68,8 +68,12 @@ def register_routes(app, get_db_connection, job_owner, load_job,
         owner = job_owner(request.cookies.get('session', ''), ip)
 
         conn = get_db_connection()
-        row = load_job(conn, job_id, owner)
-        conn.close()
+        try:
+            row = load_job(conn, job_id, owner)
+        finally:
+            # job_status() already closes in a finally; without it, a raise
+            # from load_job (e.g. DB locked) leaked this connection (#45).
+            conn.close()
         if row is None:
             return jsonify({"error": "Job not found."}), 404
 
