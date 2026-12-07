@@ -4,7 +4,7 @@ import os
 import sqlite3
 from flask import request, jsonify, make_response
 from argon2 import PasswordHasher
-from argon2.exceptions import VerifyMismatchError
+from argon2.exceptions import VerifyMismatchError, InvalidHashError
 from itsdangerous import URLSafeTimedSerializer, SignatureExpired, BadSignature
 import resend
 
@@ -34,13 +34,13 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
             return jsonify({"error": "Password must be at least 8 characters."}), 400
         username = username.strip().lower()
 
+        conn = None
         try:
             conn = get_db_connection()
 
             retry_after = rate_limit.rate_limit_retry_after(conn, 'register', http.client_ip(), rate_limits=rate_limits)
             if retry_after:
                 conn.commit()
-                conn.close()
                 return rate_limit.too_many_requests(retry_after)
 
             existing = conn.execute(
@@ -67,7 +67,6 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
                 send_confirmation_email(username)
 
             conn.commit()
-            conn.close()
             return jsonify(REGISTER_OK), 201
         except Exception as e:
             import traceback
@@ -75,6 +74,9 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
             print(f"REGISTRATION ERROR for {username}: {e}")
             print(traceback.format_exc())
             return jsonify({"error": "Registration failed. Please try again."}), 500
+        finally:
+            if conn is not None:
+                conn.close()
 
 
     @app.route('/resend-confirmation', methods=['POST'])
@@ -85,13 +87,13 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
         if not isinstance(username, str) or not email_re.match(username):
             return jsonify({"error": "Enter a valid email address."}), 400
 
+        conn = None
         try:
             conn = get_db_connection()
 
             retry_after = rate_limit.rate_limit_retry_after(conn, 'resend', http.client_ip(), rate_limits=rate_limits)
             if retry_after:
                 conn.commit()
-                conn.close()
                 return rate_limit.too_many_requests(retry_after)
 
             existing = conn.execute(
@@ -109,11 +111,13 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
                 send_confirmation_email(username)
 
             conn.commit()
-            conn.close()
             return jsonify(RESEND_OK), 200
         except Exception as e:
             print(f"RESEND ERROR for {username}: {e}")
             return jsonify({"error": "Could not resend confirmation. Please try again."}), 500
+        finally:
+            if conn is not None:
+                conn.close()
 
 
     @app.route('/webhooks/resend', methods=['POST'])
@@ -156,6 +160,7 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
         except Exception:
             return "bad request", 400
 
+        conn = None
         try:
             conn = get_db_connection()
             if event_type == 'email.bounced':
@@ -165,15 +170,19 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
                 for address in addresses:
                     email.suppress_email(conn, address, 'spam_complaint', detail)
             else:
-                conn.close()
                 return "ok", 200
 
             conn.commit()
-            conn.close()
+            return "ok", 200
         except Exception as e:
+            # Non-2xx so Resend retries the event: a 200 here would tell
+            # Resend the bounce/complaint was handled and silently drop it
+            # exactly when the DB is contended (bug-hunter review of #45).
             print(f"WEBHOOK ERROR for {event_type}: {e}")
-
-        return "ok", 200
+            return "suppression failed", 500
+        finally:
+            if conn is not None:
+                conn.close()
 
 
     @app.route('/user/<username>/tier', methods=['PATCH'])
@@ -182,6 +191,7 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
         if token != os.environ.get('ADMIN_KEY'):
             return jsonify({"error": "Unauthorized"}), 401
 
+        conn = None
         try:
             data = request.json or {}
             tier_id = data.get('tier_id')
@@ -191,32 +201,32 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
             conn = get_db_connection()
             conn.execute("UPDATE users SET subscription_tier_id = ? WHERE username = ?", (tier_id, username))
             conn.commit()
-            conn.close()
             return jsonify({"success": True}), 200
         except Exception as e:
             print(f"TIER UPDATE ERROR: {e}")
             return jsonify({"error": "Failed to update tier"}), 500
+        finally:
+            if conn is not None:
+                conn.close()
 
 
     @app.route('/confirm/<token>')
     def confirm_email(token):
+        conn = None
         try:
             conn = get_db_connection()
             conn.row_factory = sqlite3.Row
 
             username = serializer.loads(token, salt='email-confirm', max_age=3600)
             if not isinstance(username, str) or not email_re.match(username):
-                conn.close()
                 return confirm_page("Invalid link", "The confirmation link is invalid or has expired.")
 
             user = conn.execute("SELECT username FROM users WHERE username = ? AND is_active = 0", (username,)).fetchone()
             if not user:
-                conn.close()
                 return confirm_page("Already confirmed", "This account has already been confirmed.")
 
             conn.execute("UPDATE users SET is_active = 1 WHERE username = ?", (username,))
             conn.commit()
-            conn.close()
             return confirm_page("Confirmed", "Your account is now active. You can log in.")
         except SignatureExpired:
             return confirm_page("Expired", "The confirmation link has expired.")
@@ -225,6 +235,12 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
         except Exception as e:
             print(f"CONFIRMATION ERROR: {e}")
             return confirm_page("Error", "There was an error confirming your account.")
+        finally:
+            # The expired/garbage-token handlers above run AFTER the
+            # connection is open; without this, every invalid confirm-link
+            # click leaked one connection (bug-hunter review of #45).
+            if conn is not None:
+                conn.close()
 
 
     @app.route('/login', methods=['POST'])
@@ -261,7 +277,12 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
             if user:
                 try:
                     password_ok = ph.verify(user['password_hash'], password)
-                except VerifyMismatchError:
+                except (VerifyMismatchError, InvalidHashError):
+                    # InvalidHashError (malformed/stale stored hash) is a
+                    # ValueError subclass, NOT an Argon2Error — catching
+                    # only VerifyMismatchError let it escape to a 500 that
+                    # skipped the failure record below: the same brute-force
+                    # hole with a narrower trigger (bug-hunter review #45).
                     password_ok = False
 
             if password_ok:
@@ -299,15 +320,18 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
         if not token:
             return jsonify({"success": False}), 401
 
+        conn = None
         try:
             username = serializer.loads(token, salt='session', max_age=604800)
             conn = get_db_connection()
             conn.execute("UPDATE users SET has_completed_tour = 1 WHERE username = ?", (username,))
             conn.commit()
-            conn.close()
             return jsonify({"success": True})
         except Exception:
             return jsonify({"success": False}), 401
+        finally:
+            if conn is not None:
+                conn.close()
 
 
     @app.route('/logout', methods=['POST'])
