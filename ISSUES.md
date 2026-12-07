@@ -364,3 +364,86 @@ The SSH key is `memoryillumination@gmail.com` (repo owner, push access). `gh`
 was initially authenticated as `Akcl7777`, which has **pull-only** access and
 therefore could not open a PR. Since resolved by re-authenticating as
 `memoryillumination`, but the mismatch is easy to reintroduce.
+
+---
+
+## 8. Found while building the #34 smoke suite (2026-12-06)
+
+The new self-contained smoke suite (`tests/`) exercises the full API against
+an isolated backend with stubbed `modal`/`resend`. Building it surfaced two
+real bugs (fixed in the #34 PR) and documents three remaining gaps.
+
+### 8.1 ~~Wrong-password login returned 500, skipped rate-limit recording, and leaked a DB connection~~ FIXED
+**`backend/auth/routes.py` — `login()`** — `ph.verify()` *raises*
+`VerifyMismatchError` on a wrong password; it does not return `False`. The
+exception escaped the route's 401 branch, so every wrong-password login
+returned a generic 500. Two knock-on effects: the failure-recording call in
+the `else` branch never ran, meaning **wrong passwords for existing accounts
+never counted toward the login rate limit** (brute-force protection only ever
+covered nonexistent accounts), and the DB connection was never closed — the
+uncommitted rate-limit `DELETE` held the SQLite write lock, stalling other
+writers with "database is locked". Fixed by catching `VerifyMismatchError`
+into a `password_ok` flag and moving `conn.close()` into a `finally`.
+
+### 8.2 ~~Resend webhook suppression never worked — two stacked bugs~~ FIXED
+**`backend/auth/routes.py` — `resend_webhook()`** and **`backend/app.py` —
+`verify_webhook_signature()`** — the suppression path had two independent bugs:
+
+1. **Signature check 500'd on every request.** The payload was read with
+   `request.get_data(as_text=True)` (a `str`), then the verifier computed
+   `f"{id}.{ts}.".encode() + payload` → `TypeError: can't concat str to bytes`.
+   Fixed by reading raw bytes.
+2. **The handler parsed a payload shape Resend never sends.** It read a
+   top-level `email` field, but real events nest the recipient under `data.to`
+   (an array; one recipient per event). Even after fix 1, every real
+   bounce/complaint would "suppress" the empty string instead of the address.
+   Fixed to parse `data.to` (with `data.bounce.message` as the detail); an
+   event without recipients is now a no-op.
+
+Net effect before the fix: **bounce/complaint suppression never worked at
+all** — suppressed addresses kept receiving confirmation emails. (No junk
+`''` suppression rows accumulated in production, because bug 1 500'd every
+request before suppression ran.) Also hardened: a non-ASCII `svix-signature`
+header value raised `TypeError` inside `compare_digest` → unauthenticated 500;
+now rejected as 401. The smoke suite's webhook tests use the real Resend
+payload shape — an earlier version matched the handler's wrong expectations,
+i.e. pinned the bug instead of the contract.
+
+### 8.3 The `tier` and `confirm` rate limits are configured but never enforced
+`backend/.config.json` defines `tier` (3/600s) and `confirm` (5/300s), and
+`app.py` loads them into `RATE_LIMITS` — but `update_subscription_tier()` and
+`confirm_email()` never call the rate limiter. Dead configuration. The smoke
+suite documents current behavior (`rl_tier_limit_configured_but_not_enforced`)
+and will fail, correctly, once enforcement is added.
+
+### 8.4 Malformed `settings` JSON on /upload-endpoint returns 500, not 400
+`backend/upload.py` parses `settings` with an unguarded `json.loads()` before
+any validation, so `{"settings": "{oops"}` surfaces as a 500 HTML error page.
+Should be a 400 with a JSON error body like the other input validation. The
+smoke suite pins current behavior and flags the test to flip when fixed.
+
+### 8.5 The connection-leak shape of 8.1 exists in four more places
+`register()`, `resend_confirmation()` and `update_subscription_tier()` close
+the connection on happy paths but not in their `except` branches, and
+`backend/jobs.py`'s `job_result()` opens a connection, calls `load_job()`,
+then closes with no try/finally — if `load_job` raises (e.g. DB locked) the
+connection leaks. Lower frequency than 8.1 (their exceptions are rarer), but
+same shape: a leaked connection on an open write transaction can stall the
+SQLite writer. Worth a sweep to `try/finally` if any of them grows error
+handling.
+
+### 8.6 `periodic_cleanup()` never runs — the jobs table grows unbounded
+**`backend/app.py` — `increment_request_count()`** — the "every 100 requests"
+counter is a local variable (`request_count = 0; request_count += 1`), so it
+never reaches `CLEANUP_INTERVAL` and `db.periodic_cleanup()` is dead code.
+Rate-limit rows are still cleaned per request by `rate_limit_retry_after()`'s
+own DELETE, but job rows older than `job_retention_seconds` are never deleted.
+Open: make the counter persistent (module global or app context) or move
+cleanup to a scheduled task.
+
+### Note — the Modal protocol path is now testable offline
+§3.2 said the spawn/poll path had never run against a live GPU. It still
+hasn't — but `tests/harness.py` now stubs `modal` (behavior switched per
+test: done/pending/transient/error/output_expired/function_timeout), so the
+202 → poll → result protocol, job ownership, and expiry logic are covered
+deterministically in CI-less environments.
