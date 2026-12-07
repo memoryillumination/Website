@@ -181,6 +181,23 @@ def auth_login_wrong_password(h):
     assert h.rate_bucket_hits("login") >= 1, "failed login was not recorded against the rate limiter"
 
 
+def auth_login_no_existence_leak(h):
+    # Existing vs nonexistent account: identical status AND body on wrong
+    # password, so login can't be used to enumerate accounts.
+    email, _, _ = h.new_user()
+    r_existing = requests.post(
+        h.url("/login"), json={"username": email, "password": "wrong-password-1"}, timeout=15
+    )
+    r_ghost = requests.post(
+        h.url("/login"),
+        json={"username": f"ghost-{random_string(6)}@example.com", "password": "wrong-password-1"},
+        timeout=15,
+    )
+    assert r_existing.status_code == 401
+    assert r_ghost.status_code == 401
+    assert r_existing.json() == r_ghost.json(), "login responses differ — account enumeration leak"
+
+
 def auth_login_invalid_email_format(h):
     r = requests.post(h.url("/login"), json={"username": "nope", "password": "longenough1"}, timeout=15)
     assert r.status_code == 400
@@ -431,19 +448,31 @@ def rl_register_limit(h):
 
 def rl_login_limit_counts_only_failures(h):
     limit, _ = h.rate_limit("login")
+    # Create the existing-account user FIRST: new_user() clears rate buckets,
+    # which would wipe the failures accumulated below.
+    email, _, _ = h.new_user()
     h.clear_rate_buckets()
     # Successful logins must never consume quota (no legitimate lockout).
     h.smoke_session()
     h.smoke_session()
     assert h.rate_bucket_hits("login") == 0, "successful login recorded a rate-limit hit"
 
-    for i in range(limit):
+    for i in range(limit - 1):
         r = requests.post(
             h.url("/login"),
             json={"username": f"ghost{i}@example.com", "password": "wrong-password"},
             timeout=15,
         )
         assert r.status_code == 401, f"failed login {i + 1}/{limit} -> {r.status_code}"
+
+    # One failure against an EXISTING account: this is the path the pre-fix
+    # VerifyMismatchError leak skipped, so it doubles as regression cover
+    # for the brute-force hole inside the limiter test.
+    r = requests.post(
+        h.url("/login"), json={"username": email, "password": "wrong-password"}, timeout=15
+    )
+    assert r.status_code == 401, f"existing-user failure -> {r.status_code}"
+    assert h.rate_bucket_hits("login") >= limit, "existing-user failure not recorded"
 
     r = requests.post(
         h.url("/login"),
@@ -646,11 +675,65 @@ def err_webhook_with_bad_signature(h):
 
 def err_webhook_valid_bounce_suppresses(h):
     email = f"bounce-{random_string(8)}@example.com"
-    payload = json.dumps({"type": "email.bounced", "email": email, "reason": "hard_bounce"}).encode()
+    # Real Resend shape: recipient nested under data.to (array), bounce
+    # details under data.bounce. The old handler read a top-level 'email'
+    # field that Resend never sends — tests must use the real contract or
+    # they pin the bug instead of the behavior.
+    payload = json.dumps({
+        "type": "email.bounced",
+        "created_at": "2026-12-07T00:00:00.000Z",
+        "data": {
+            "email_id": "stub-email-id",
+            "to": [email],
+            "bounce": {"type": "Permanent", "subType": "General",
+                       "message": "recipient address unreachable"},
+        },
+    }).encode()
     headers, payload = sign_webhook_payload(h.webhook_secret, payload)
     r = requests.post(h.url("/webhooks/resend"), headers=headers, data=payload, timeout=15)
     assert r.status_code == 200, r.text
     assert h.is_suppressed(email), "bounced address not suppressed"
+
+
+def err_webhook_complained_suppresses(h):
+    email = f"complaint-{random_string(8)}@example.com"
+    payload = json.dumps({
+        "type": "email.complained",
+        "created_at": "2026-12-07T00:00:00.000Z",
+        "data": {"email_id": "stub-email-id", "to": [email]},
+    }).encode()
+    headers, payload = sign_webhook_payload(h.webhook_secret, payload)
+    r = requests.post(h.url("/webhooks/resend"), headers=headers, data=payload, timeout=15)
+    assert r.status_code == 200, r.text
+    assert h.is_suppressed(email), "complained address not suppressed"
+
+
+def err_webhook_missing_recipients_is_noop(h):
+    # A validly signed event without data.to must not suppress anything —
+    # in particular not the empty string (the pre-fix handler's behavior).
+    payload = json.dumps({
+        "type": "email.bounced",
+        "created_at": "2026-12-07T00:00:00.000Z",
+        "data": {"email_id": "stub-email-id"},
+    }).encode()
+    headers, payload = sign_webhook_payload(h.webhook_secret, payload)
+    r = requests.post(h.url("/webhooks/resend"), headers=headers, data=payload, timeout=15)
+    assert r.status_code == 200, r.text
+    assert not h.is_suppressed(""), "empty-string suppression row created"
+
+
+def err_webhook_nonascii_signature_rejected(h):
+    # A non-ASCII svix-signature value used to raise TypeError inside
+    # compare_digest and escape as an unauthenticated 500.
+    payload = json.dumps({
+        "type": "email.bounced",
+        "created_at": "2026-12-07T00:00:00.000Z",
+        "data": {"to": ["x@y.com"]},
+    }).encode()
+    headers, payload = sign_webhook_payload(h.webhook_secret, payload)
+    headers["svix-signature"] = "v1,ünïcöde-sigñature"
+    r = requests.post(h.url("/webhooks/resend"), headers=headers, data=payload, timeout=15)
+    assert r.status_code == 401, f"non-ASCII signature must 401, not 5xx: {r.status_code}"
 
 
 def err_webhook_stale_timestamp_rejected(h):
@@ -723,6 +806,7 @@ CATEGORIES = [
         ("expired confirmation token rejected", auth_confirm_expired_token),
         ("login sets httponly session cookie", auth_login_sets_session_cookie),
         ("login with wrong password returns 401", auth_login_wrong_password),
+        ("login does not leak account existence", auth_login_no_existence_leak),
         ("login validates email format", auth_login_invalid_email_format),
         ("resend-confirmation queues another email", auth_resend_confirmation),
         ("resend-confirmation does not enumerate accounts", auth_resend_does_not_enumerate),
@@ -766,7 +850,10 @@ CATEGORIES = [
         ("malformed settings JSON returns 500 (known gap, should be 400)", err_malformed_settings_json),
         ("webhook without signature rejected", err_webhook_without_signature),
         ("webhook with bad signature rejected", err_webhook_with_bad_signature),
-        ("valid webhook suppresses bounced address", err_webhook_valid_bounce_suppresses),
+        ("valid bounce webhook (real Resend shape) suppresses address", err_webhook_valid_bounce_suppresses),
+        ("complaint webhook suppresses address", err_webhook_complained_suppresses),
+        ("webhook without recipients suppresses nothing (no empty-string row)", err_webhook_missing_recipients_is_noop),
+        ("webhook with non-ASCII signature rejected, not 500", err_webhook_nonascii_signature_rejected),
         ("webhook with stale timestamp rejected", err_webhook_stale_timestamp_rejected),
     ]),
     ("Auth Middleware", [

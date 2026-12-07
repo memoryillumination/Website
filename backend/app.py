@@ -268,12 +268,20 @@ def verify_webhook_signature(headers, payload):
         return False
 
     signed = f"{msg_id}.{timestamp}.".encode() + payload
-    expected = base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
+    expected = base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest())
 
     for candidate in signatures.split():
         version, _, value = candidate.partition(',')
-        if version == 'v1' and hmac.compare_digest(value, expected):
-            return True
+        if version != 'v1':
+            continue
+        try:
+            # compare_digest() on str raises TypeError for non-ASCII header
+            # values, which would escape as an unauthenticated 500. Encode
+            # to bytes and skip anything non-ASCII — it can't be valid b64.
+            if hmac.compare_digest(value.encode('ascii'), expected):
+                return True
+        except UnicodeEncodeError:
+            continue
     return False
 
 

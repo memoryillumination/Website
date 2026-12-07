@@ -138,19 +138,32 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
             return "bad request", 400
 
         event_type = data.get('type', '')
+        event = data.get('data')
+        if not isinstance(event, dict):
+            event = {}
         try:
-            address = (data.get('email') or '').lower()
-            reason = data.get('reason', 'unknown')
-            detail = data.get('detail')
+            # Real Resend events nest the recipient under data.to (an array;
+            # one recipient per event). The old code read a top-level 'email'
+            # field Resend never sends, so every real bounce/complaint
+            # "suppressed" the empty string instead of the address — the
+            # second half of the suppression fix (bug-hunter review of #34).
+            to = event.get('to') or []
+            if isinstance(to, str):
+                to = [to]
+            addresses = sorted({str(a).strip().lower() for a in to if str(a).strip()})
+            bounce = event.get('bounce')
+            detail = bounce.get('message') if isinstance(bounce, dict) else None
         except Exception:
             return "bad request", 400
 
         try:
             conn = get_db_connection()
             if event_type == 'email.bounced':
-                email.suppress_email(conn, address, 'hard_bounce', detail)
+                for address in addresses:
+                    email.suppress_email(conn, address, 'hard_bounce', detail)
             elif event_type == 'email.complained':
-                email.suppress_email(conn, address, 'spam_complaint', detail)
+                for address in addresses:
+                    email.suppress_email(conn, address, 'spam_complaint', detail)
             else:
                 conn.close()
                 return "ok", 200
@@ -158,7 +171,7 @@ def register_routes(app, get_db_connection, ph, serializer, deploy_env, is_produ
             conn.commit()
             conn.close()
         except Exception as e:
-            print(f"WEBHOOK ERROR for {address}: {e}")
+            print(f"WEBHOOK ERROR for {event_type}: {e}")
 
         return "ok", 200
 
